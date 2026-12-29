@@ -147,6 +147,8 @@ Visit [BioCode Commons](https://biocode-commons.github.io/) for the project coll
 and contact information. Useful contributions include reproducible failure cases,
 performance measurements on other machines, and review of the alignment changes.
 
+NuMAFFT is maintained by [Yihan Hong](https://github.com/yih0nk).
+
 <a id="acknowledgments-and-references"></a>
 
 ## Acknowledgments and references <sup><sub>[↑ Contents](#contents)</sub></sup>
