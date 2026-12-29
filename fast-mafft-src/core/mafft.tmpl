@@ -1,13 +1,25 @@
 #! /bin/bash 
 er=0;
-myself=`dirname "$0"`/`basename "$0"`; export myself
+# fast-mafft: this script starts a helper program only where bash does not already know its answer.
+case "$0" in
+	*//*|*/|-*|"") progname=`basename "$0"`; myself=`dirname "$0"`/"$progname" ;;
+	/*/*|[!/]*/*) progname="${0##*/}"; myself="${0%/*}/$progname" ;;
+	/*) progname="${0##*/}"; myself="//$progname" ;;
+	*) progname="$0"; myself="./$progname" ;;
+esac
+export myself
 version="v7.526 (2024/Apr/26)"; export version
 function awk() { LC_ALL=C command awk "$@"; } # in German, French etc. macOS awk and mawk print 0,1, which MAFFT reads as 0
 LANG=C; export LANG
-os=`uname`
-progname=`basename "$0"`
+case "${BASH_VERSINFO[5]}" in
+	*-darwin*) os="darwin" ;;
+	*-linux*) os="linux" ;;
+	*) os=`uname` ;;
+esac
 windows="no"
-if [ `echo $os | grep -i cygwin` ]; then
+if [ "$os" = "darwin" -o "$os" = "linux" ]; then
+	:
+elif [ `echo $os | grep -i cygwin` ]; then
 	os="cygwin"
 	windows="yes"
 elif [ `echo $os | grep -i msys` ]; then
@@ -55,7 +67,18 @@ if [ -x "$prefix/version" ]; then
 		versionbin="0.000"
 fi
 
-if ! expr "$version" : v"$versionbin" > /dev/null ; then
+# fast-mafft: same answers as expr(1) for a plain integer in "N - 0", N : "[0-9]" and N : "[0-9\-]".
+function expr() {
+	if [ $# -eq 3 ] && [[ "$1" =~ ^(0|-?[1-9][0-9]{0,8})$ ]]; then
+		case "$2 $3 $1" in
+			"- 0 "*) echo "$1"; [ "$1" != "0" ]; return ;;
+			": [0-9] "[0-9]*|": [0-9\-] "*) echo 1; return 0 ;;
+		esac
+	fi
+	command expr "$@"
+}
+
+if [[ "$version" != v"$versionbin"* ]] && ! expr "$version" : v"$versionbin" > /dev/null ; then
 	echo "" 1>&2
 	echo "v$versionbin != $version" 1>&2
 	echo "" 1>&2
@@ -1083,7 +1106,7 @@ if [ $# -gt 0 ]; then
 		MAFFT_TMPDIR="$TMPDIR"
 	fi
 
-	TMPFILE=`env TMPDIR="$MAFFT_TMPDIR" mktemp -dt "$progname.XXXXXXXXXX"`
+	TMPFILE=`TMPDIR="$MAFFT_TMPDIR" mktemp -dt "$progname.XXXXXXXXXX"`
 	if [ $? -ne 0 ]; then
 		echo "mktemp seems to be obsolete. Re-trying without -t" 1>&2
 		mkdir -p "$MAFFT_TMPDIR/tmp" 1>&2
@@ -1091,7 +1114,7 @@ if [ $# -gt 0 ]; then
 	fi	
 
 #	lfs getstripe $TMPFILE  2>/dev/null && lfs setstripe -c 1 $TMPFILE # 2017/Oct
-	lfs getstripe "$TMPFILE" > /dev/null 2>&1 && lfs setstripe -c 1 "$TMPFILE" > /dev/null 2>&1 # 2018/Feb
+	type lfs > /dev/null 2>&1 && lfs getstripe "$TMPFILE" > /dev/null 2>&1 && lfs setstripe -c 1 "$TMPFILE" > /dev/null 2>&1 # 2018/Feb
 
 	if [ $os = "cygwin" ]; then
 		TMPFILE=`cygpath -w "$TMPFILE"`  # necessary to pass path to f2cl on cyswin, somehow unnecessary in msys.
@@ -1130,13 +1153,16 @@ function removetmpfile() { # for MPI
 			fi
 
 
-# fast-mafft (overhead lever): tr copies only about 30-50 MB/s. For a regular file whose bytes are
-# all ASCII, crtolf writes what tr "\r" "\n" writes in any locale (CR -> LF, all else unchanged).
-# It exits non-zero on any other input (a byte >= 0x80, an I/O error), and then the original
-# pipeline runs and rewrites infile. stdin, pipes and Windows always take the original pipeline.
-			if [ "$windows" = "no" ] && [ "$1" != "-" ] && [ -f "$1" ] && [ -x "$prefix/crtolf" ] && "$prefix/crtolf" "$1" > "$TMPFILE/infile" 2>/dev/null; then
-				:
+# fast-mafft: crtolf does the work of tr and grep -c on a regular ASCII file; on any other input it fails and the original pipeline runs.
+			headercounts=""
+			asciifile=""
+			if [ "$windows" = "no" ] && [ "$1" != "-" ] && [ -f "$1" ] && [ -x "$prefix/crtolf" ] && headercounts=`"$prefix/crtolf" "$1" "$TMPFILE/infile" 2>/dev/null`; then
+				case "$1" in
+					*UTF-16*|*UTF-32*) ;;
+					*) asciifile="$1" ;;
+				esac
 			else
+				headercounts=""
 				cat "$1"              | tr "\r" "\n" > "$TMPFILE/infile"
 			fi
 			echo ""                             >> "$TMPFILE/infile"
@@ -1157,7 +1183,10 @@ function removetmpfile() { # for MPI
 				mv "$TMPFILE/_addfile" "$TMPFILE/_tofilter"
 				"$prefix/filter" -m $maxambiguous $seqtype -i "$TMPFILE/_tofilter" > "$TMPFILE/_addfile" 2>>"$progressfile" || exit 1
 			fi
-			cat "$TMPFILE/_addfile" >> "$TMPFILE/infile"
+			if [ -s "$TMPFILE/_addfile" ]; then
+				headercounts=""
+				cat "$TMPFILE/_addfile" >> "$TMPFILE/infile"
+			fi
 
 			mafftfiltercopy "$scorematrix" "$TMPFILE/_aamtx"
 			mafftfiltercopy "$mergetable" "$TMPFILE/_subalignmentstable"
@@ -1185,7 +1214,7 @@ $laraparams
 $pdblist
 $ownlist"
 			for f in $filelist; do
-				[ "$f" = "/dev/null" ] && continue # fast-mafft: file(1) never reports UTF-16/32 for /dev/null
+				{ [ "$f" = "/dev/null" ] || [ "$f" = "$asciifile" ]; } && continue # fast-mafft: file(1) never reports UTF-16/32 for these
 				file "$f" 2>/dev/null | grep -e 'UTF-16' -e 'UTF-32' >& /dev/null && printf "$f: UTF-16 or UTF-32? Convert this file to ASCII\n\n" 1>&2 && exit 1;
 			done
 			IFS=$SAVEIFS
@@ -1228,9 +1257,12 @@ $ownlist"
 
 	if [ $numthreads -lt 0 ]; then
 		if [ $os = "linux" ]; then
-			nlogicalcore=`cat /proc/cpuinfo | grep "^processor" | uniq | wc -l`
-			ncoresinacpu=`cat /proc/cpuinfo | grep 'cpu cores' | uniq | awk '{print $4}'`
-			nphysicalcpu=`cat /proc/cpuinfo | grep 'physical id' | sort | uniq | wc -l`
+# fast-mafft: one pass over /proc/cpuinfo: processors, sockets, then the cores per socket.
+			cpucounts=`awk '/^processor/&&$0!=p{n++;p=$0} /cpu cores/&&$0!=c{k=k (c==""?"":"\n") $4;c=$0} /physical id/&&!($0 in s){s[$0];m++} END{print n+0,m+0,k}' /proc/cpuinfo`
+			nlogicalcore="${cpucounts%% *}"
+			cpucounts="${cpucounts#* }"
+			nphysicalcpu="${cpucounts%% *}"
+			ncoresinacpu="${cpucounts#* }"
 			if [ $nlogicalcore -eq 0 ]; then
 				echo "Cannot get the number of processors from /proc/cpuinfo" 1>>"$progressfile"
 				exit 1
@@ -1316,8 +1348,7 @@ $ownlist"
 
 	if [ $auto -eq 1 ]; then
 		"$prefix/countlen" < "$TMPFILE/infile" > "$TMPFILE/size" 2>>"$progressfile"
-		nseq=`awk '{print $1}' "$TMPFILE/size"`
-		nlen=`awk '{print $3}' "$TMPFILE/size"`
+		read nseq sizex nlen sizerest < "$TMPFILE/size"
 
 		if [ $nlen -lt 3000 -a $nseq -lt 100 ]; then
 			distance="local"
@@ -1437,12 +1468,12 @@ $ownlist"
 		fi
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$sueff\" < 0.0 || 0.0+\"$sueff\" > 1.0 )}"` -gt 0 ]; then
+	if [ "$sueff" != "1.0" ] && [ `awk "BEGIN {print( 0.0+\"$sueff\" < 0.0 || 0.0+\"$sueff\" > 1.0 )}"` -gt 0 ]; then
 		printf "\n%s\n\n" "The argument of --mixedlinkage must be between 0.0 and 1.0" 1>>"$progressfile"
 		exit 1;
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$maxambiguous\" < 0.0 || 0.0+\"$maxambiguous\" > 1.0 )}"` -gt 0 ]; then
+	if [ "$maxambiguous" != "1.0" ] && [ `awk "BEGIN {print( 0.0+\"$maxambiguous\" < 0.0 || 0.0+\"$maxambiguous\" > 1.0 )}"` -gt 0 ]; then
 		printf "\n%s\n\n" "The argument of --maxambiguous must be between 0.0 and 1.0" 1>>"$progressfile"
 		exit 1;
 	fi
@@ -1460,7 +1491,7 @@ $ownlist"
 		gopdist=$gop
 	fi
 
-	if [ $unalignlevel != "0.0" -o `awk "BEGIN {print( 0.0+\"$spfactor\" < 100.0 )}"` -gt 0 ]; then
+	if [ "$unalignlevel $spfactor" != "0.0 100.0" ] && [ $unalignlevel != "0.0" -o `awk "BEGIN {print( 0.0+\"$spfactor\" < 100.0 )}"` -gt 0 ]; then
 		nmodel=" -: "
 		termgapopt=" "
 		if [ $distance = "localgenaf" ]; then
@@ -1479,21 +1510,21 @@ $ownlist"
 		fi
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$spfactor\" < 1.0 )}"` -gt 0 ]; then
+	if [ "$spfactor" != "100.0" ] && [ `awk "BEGIN {print( 0.0+\"$spfactor\" < 1.0 )}"` -gt 0 ]; then
 			printf "\n%s\n" "shiftpenalty must be >1." 1>>"$progressfile"
 			exit 1;
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$fixthreshold\" < 0.0 )}"` -gt 0 ]; then
+	if [ "$fixthreshold" != "0.0" ] && [ `awk "BEGIN {print( 0.0+\"$fixthreshold\" < 0.0 )}"` -gt 0 ]; then
 		printf "\n%s\n\n" "The 'fix' parameter must be >= 0.0" 1>>"$progressfile"
 		exit 1;
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$unalignlevel\" < 0.0 || 0.0+\"$unalignlevel\" > 1.0 )}"` -gt 0 ]; then
+	if [ "$unalignlevel" != "0.0" ] && [ `awk "BEGIN {print( 0.0+\"$unalignlevel\" < 0.0 || 0.0+\"$unalignlevel\" > 1.0 )}"` -gt 0 ]; then
 		printf "\n%s\n\n" "The 'unalignlevel' parameter must be between 0.0 and 1.0" 1>>"$progressfile"
 		exit 1;
 	fi
-	if [ `awk "BEGIN {print( 0.0+\"$unalignlevel\" > 0.0 )}"` -gt 0 ]; then
+	if [ "$unalignlevel" != "0.0" ] && [ `awk "BEGIN {print( 0.0+\"$unalignlevel\" > 0.0 )}"` -gt 0 ]; then
 		laof="0"
 		lexp="0"
 		pgaof="0"
@@ -1522,18 +1553,24 @@ $ownlist"
 #		fi
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$similarityoffset\" != 0.0 && 0.0+\"$unalignlevel\" != 0.0 )}"` -gt 0 ]; then
+	if [ "$similarityoffset" != "0.0" ] && [ `awk "BEGIN {print( 0.0+\"$similarityoffset\" != 0.0 && 0.0+\"$unalignlevel\" != 0.0 )}"` -gt 0 ]; then
 		printf "\n%s\n\n" "Do not simultaneously specify --similaritylevel and --unalignlevel" 1>>"$progressfile"
 		exit 1;
 	fi
 
-	if [ `awk "BEGIN {print( 0.0+\"$similarityoffset\" < -1.0 || 0.0+\"$similarityoffset\" > 1.0 )}"` -gt 0 ]; then
+	if [ "$similarityoffset" != "0.0" ] && [ `awk "BEGIN {print( 0.0+\"$similarityoffset\" < -1.0 || 0.0+\"$similarityoffset\" > 1.0 )}"` -gt 0 ]; then
 		printf "\n%s\n\n" "Similarity must be between -1.0 and +1.0" 1>>"$progressfile"
 		exit 1;
 	fi
-	aof=`awk "BEGIN{print 0.0 + \"$similarityoffset\" + $aof}"`
-	laof=`awk "BEGIN{print 0.0 + \"$similarityoffset\" + $laof}"`
-	pgaof=`awk "BEGIN{print 0.0 + \"$similarityoffset\" + $pgaof}"`
+	if [ "$similarityoffset $aof $laof $pgaof" = "0.0 0.000 0.100 0.10" ]; then
+		aof="0"
+		laof="0.1"
+		pgaof="0.1"
+	else
+		aof=`awk "BEGIN{print 0.0 + \"$similarityoffset\" + $aof}"`
+		laof=`awk "BEGIN{print 0.0 + \"$similarityoffset\" + $laof}"`
+		pgaof=`awk "BEGIN{print 0.0 + \"$similarityoffset\" + $pgaof}"`
+	fi
 
 
 	if [ $parallelizationstrategy = "BESTFIRST" -o  $parallelizationstrategy = "BAATARI0" ]; then
@@ -1851,7 +1888,11 @@ $ownlist"
 	fi
 #
 
-	formatcheck=`grep -c '^[[:blank:]]\+>' "$TMPFILE/infile" | head -1 `
+	if [ "$headercounts" ]; then
+		formatcheck="${headercounts% *}"
+	else
+		formatcheck=`grep -c '^[[:blank:]]\+>' "$TMPFILE/infile" | head -1 `
+	fi
 	if [ $formatcheck -gt 0 ]; then
 		echo "The first character of a description line must be " 1>&2
 		echo "the greater-than (>) symbol, not a blank."           1>&2
@@ -1860,7 +1901,11 @@ $ownlist"
 		exit 1
 	fi
 
-	nseq=`grep -c '^[>|=]' "$TMPFILE/infile" | head -1 ` 
+	if [ "$headercounts" ]; then
+		nseq="${headercounts#* }"
+	else
+		nseq=`grep -c '^[>|=]' "$TMPFILE/infile" | head -1 ` 
+	fi
 	if [ $nseq -eq 2 ]; then
 		cycle=1
 	fi
@@ -2234,7 +2279,7 @@ $ownlist"
 		strategy=$strategy"large-"
 	fi
 #	if [ `echo "$weighti>0.0" | bc` -gt 0 ]; then
-	if [ `awk "BEGIN {print(0.0+\"$weighti\">0.0)}"` -gt 0 ]; then
+	if [ "$weighti" = "2.7" ] || { [ "$weighti" != "0.0" ] && [ `awk "BEGIN {print(0.0+\"$weighti\">0.0)}"` -gt 0 ]; }; then
 		strategy=$strategy"I"
 	fi
 	strategy=$strategy"NS-"
@@ -2321,7 +2366,7 @@ $ownlist"
 	
 		pushd "$TMPFILE" > /dev/null
 
-		cat /dev/null > pre
+		: > pre
 
 #		echo "nseq = " $nseq              1>>"$progressfile"
 #		echo "distance = " $distance      1>>"$progressfile"
@@ -2428,10 +2473,10 @@ $ownlist"
 			mv infile infile2
 			if [ $anysymbol -eq 1 ]; then
 				mv orig orig2
-				cat /dev/null > orig
+				: > orig
 			fi
-			cat /dev/null > infile
-			cat /dev/null > hat3.seed
+			: > infile
+			: > hat3.seed
 			seedoffset=0
 #			echo "seednseq="$seednseq
 #			echo "seedoffset="$seedoffset
@@ -2534,7 +2579,7 @@ $ownlist"
 #				cat infile2 >> infile
 			fi
 		else
-			cat /dev/null > hat3.seed
+			: > hat3.seed
 		fi
 #		cat hat3.seed
 
