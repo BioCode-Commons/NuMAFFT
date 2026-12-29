@@ -37,4 +37,9 @@ The imported source documents a multithread corner case when the alignment cross
 implementation can produce a different alignment. Historical logs include such a
 case. See [benchmarks](../BENCHMARKS.md) for the evidence and limitations.
 
+With `LC_ALL` or `LC_NUMERIC` set to a locale that writes 0,1 for 0.1, such as German
+or French, some versions of `awk` make upstream v7.526 use wrong gap penalties and
+return a different alignment. NuMAFFT returns the alignment upstream gives in the C
+locale.
+
 The original source and its development history are identified in [NOTICE.md](../NOTICE.md).

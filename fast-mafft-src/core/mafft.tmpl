@@ -2,6 +2,7 @@
 er=0;
 myself=`dirname "$0"`/`basename "$0"`; export myself
 version="v7.526 (2024/Apr/26)"; export version
+function awk() { LC_ALL=C command awk "$@"; } # in German, French etc. macOS awk and mawk print 0,1, which MAFFT reads as 0
 LANG=C; export LANG
 os=`uname`
 progname=`basename "$0"`
