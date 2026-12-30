@@ -401,6 +401,103 @@ void intergroup_score_multimtx( int **whichmtx, double ***scoringmatrices, char 
 #endif
 //	return( score );
 }
+// Exact integer intergroup_score(); returns 0 if scores are not whole or a gap does not score zero
+static int intergroup_score_whole( char **seq1, char **seq2, double *eff1, double *eff2, int clus1, int clus2, int len, double *value )
+{
+	unsigned char code[0x100], letter[64], *c2, *pc;
+	int i, j, k, n, nl, *mtx, *res, *rp;
+	const int nw = len / 64 + 1;
+	unsigned long long *g1, *g2, *gp;
+	double v, efficient, total;
+
+	if( len < 1 || clus1 < 1 || clus2 < 1 ) return( 0 );
+	memset( code, 0xff, sizeof( code ) );
+	code['-'] = 0; letter[0] = '-'; nl = 1;
+	for( i=0; i<clus1+clus2; i++ )
+	{
+		const unsigned char *s = (const unsigned char *)( i < clus1 ? seq1[i] : seq2[i-clus1] );
+		for( k=0; k<len; k++ ) if( code[s[k]] == 0xff )
+		{
+			if( nl == 64 || s[k] == 0 ) return( 0 );
+			letter[nl] = s[k];
+			code[s[k]] = nl++;
+		}
+	}
+	mtx = malloc( 64 * 64 * sizeof( int ) );
+	res = malloc( ( (size_t)len + 1 ) * sizeof( int ) );
+	c2 = malloc( (size_t)clus2 * len );
+	g2 = calloc( (size_t)( clus2 + 1 ) * nw, sizeof( unsigned long long ) );
+	if( mtx == NULL || res == NULL || c2 == NULL || g2 == NULL ) { fprintf( stderr, "Cannot allocate memory in intergroup_score\n" ); exit( 1 ); }
+	g1 = g2 + (size_t)clus2 * nw;
+	for( i=0; i<nl; i++ ) for( j=0; j<nl; j++ )
+	{
+		v = (double)amino_dis_consweight_multi[letter[i]][letter[j]];
+		if( !( v > -1e6 && v < 1e6 ) || v != (double)(int)v || ( ( i == 0 || j == 0 ) && v != 0.0 ) )
+		{
+			free( mtx ); free( res ); free( c2 ); free( g2 );
+			return( 0 );
+		}
+		mtx[i*64+j] = (int)v;
+	}
+	for( j=0; j<clus2; j++ )
+	{
+		pc = c2 + (size_t)j * len;
+		gp = g2 + (size_t)j * nw;
+		for( k=0; k<len; k++ )
+		{
+			pc[k] = code[(unsigned char)seq2[j][k]];
+			gp[k>>6] |= (unsigned long long)( pc[k] == 0 ) << ( k & 63 );
+		}
+	}
+
+	total = 0.0;
+	for( i=0; i<clus1; i++ )
+	{
+		memset( g1, 0, nw * sizeof( *g1 ) );
+		for( k=0, n=0; k<len; k++ )
+		{
+			const int c = code[(unsigned char)seq1[i][k]];
+			if( c ) res[n++] = k; 
+			else g1[k>>6] |= 1ULL << ( k & 63 );
+		}
+		rp = res;
+		for( j=0; j<clus2; j++ )
+		{
+			long long sum = 0, sum2 = 0;
+			int runs = 0;
+			unsigned long long cy1 = 0, cy2 = 0;
+			const unsigned char *s = (const unsigned char *)seq1[i];
+			efficient = eff1[i] * eff2[j];
+			pc = c2 + (size_t)j * len;
+			gp = g2 + (size_t)j * nw;
+			for( k=0; k+1<n; k+=2 )
+			{
+				sum += mtx[code[s[rp[k]]]*64 + pc[rp[k]]];
+				sum2 += mtx[code[s[rp[k+1]]]*64 + pc[rp[k+1]]];
+			}
+			if( k < n ) sum += mtx[code[s[rp[k]]]*64 + pc[rp[k]]];
+			// adding x to a run of gaps carries to its end, which marks the run if it faces a letter
+			for( k=0; k<nw; k++ )
+			{
+				const unsigned long long a = g1[k], b = gp[k], x = a & ~b, y = b & ~a;
+				const unsigned long long an = k + 1 < nw ? g1[k+1] : 0, bn = k + 1 < nw ? gp[k+1] : 0;
+				unsigned long long t, u;
+				u = x + cy1; t = u < x; u += a; t |= u < a; cy1 = t;
+				runs += __builtin_popcountll( ( ( u ^ a ) | x ) & a & ~( ( a >> 1 ) | ( an << 63 ) ) );
+				u = y + cy2; t = u < y; u += b; t |= u < b; cy2 = t;
+				runs += __builtin_popcountll( ( ( u ^ b ) | y ) & b & ~( ( b >> 1 ) | ( bn << 63 ) ) );
+			}
+			total += (double)( sum + sum2 + (long long)runs * penalty ) * (double)efficient;
+		}
+	}
+	*value = total;
+	free( mtx );
+	free( res );
+	free( c2 );
+	free( g2 );
+	return( 1 );
+}
+
 void intergroup_score( char **seq1, char **seq2, double *eff1, double *eff2, int clus1, int clus2, int len, double *value )
 {
 	int i, j, k;
@@ -412,6 +509,8 @@ void intergroup_score( char **seq1, char **seq2, double *eff1, double *eff2, int
 
 	double gaptmpscore;
 	double gapscore = 0.0;
+
+	if( intergroup_score_whole( seq1, seq2, eff1, eff2, clus1, clus2, len, value ) ) return;
 
 //	reporterr(       "#### in intergroup_score\n" );
 
