@@ -1685,7 +1685,7 @@ static int adp_general_on( void )
 #undef ADPM_NAME
 #undef ADPM_ATTR
 #endif
-static void Adp_mrow( int ja, int jb, unsigned int rowmask, const double *su, const double * const *cu, const unsigned int *bm, double * restrict curw )
+void Adp_mrow( int ja, int jb, unsigned int rowmask, const double *su, const double * const *cu, const unsigned int *bm, double * restrict curw )
 {
 	if( __atomic_load_n( &adp_cells4, __ATOMIC_ACQUIRE ) == NULL ) adp_cells_init();
 	if( jb > ja ) adp_mrow( ja, jb, rowmask, su, cu, bm, curw );
@@ -1695,7 +1695,7 @@ static void Adp_mrow( int ja, int jb, unsigned int rowmask, const double *su, co
    some column 4b..4b+3 (columns 0..lgth2-1) */
 static TLS unsigned int *gen_bm = NULL; // work/prog3: block masks of the current A__align's profile 2
 static TLS int gen_bmcap = 0;
-static void Adp_blockmasks( unsigned int *bm, const double * const *cu, int nu, int lgth2 )
+void Adp_blockmasks( unsigned int *bm, const double * const *cu, int nu, int lgth2 )
 {
 	int u, j, nb = lgth2 / 4 + 2;
 	for( j=0; j<nb; j++ ) bm[j] = 0;

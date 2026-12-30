@@ -675,6 +675,140 @@ static double Atracking( double *lasthorizontalw, double *lastverticalw,
 	return( 0.0 );
 }
 
+// Fast row loop of partA__align, bit-identical; MAFFT_PDPVEC=0 turns it off, 2 selects two lanes
+#if ( defined( __aarch64__ ) || defined( __ARM_NEON ) || defined( __x86_64__ ) || defined( __i386__ ) ) && ( defined( __clang__ ) || __GNUC__ >= 12 )
+#define PDPV_HAVE 1
+#define PDP_H 1
+#define PDP_V 2
+#define PDP_HNEW 4
+#define PDP_VNEW 8
+#define PDPV_NAME Pdp_row_2
+#define PDPV_V 2
+#define PDPV_ATTR
+#include "pdpvec_body.h"
+#undef PDPV_NAME
+#undef PDPV_V
+#undef PDPV_ATTR
+#if defined( __x86_64__ ) || defined( __i386__ )
+#define PDPV_X86 1
+#define PDPV_NAME Pdp_row_4
+#define PDPV_V 4
+#define PDPV_ATTR __attribute__(( target( "avx2" ) ))
+#include "pdpvec_body.h"
+#undef PDPV_NAME
+#undef PDPV_V
+#undef PDPV_ATTR
+#endif
+
+static int Pdp_width( void ) // 0: use the original loops
+{
+	static int width = -1;
+	int w = __atomic_load_n( &width, __ATOMIC_RELAXED );
+	if( w < 0 )
+	{
+		char *e = getenv( "MAFFT_PDPVEC" );
+		w = e ? atoi( e ) : 4;
+		if( w != 0 && w != 2 ) w = 4;
+#ifdef PDPV_X86
+		__builtin_cpu_init();
+		if( w == 4 && !__builtin_cpu_supports( "avx2" ) ) w = 2;
+#else
+		if( w == 4 ) w = 2;
+#endif
+		__atomic_store_n( &width, w, __ATOMIC_RELAXED );
+	}
+	return( w );
+}
+
+typedef struct _Pdprun { int kind, pos1, pos2, len; } Pdprun; // kind 0: both, 1: gap in seq2, 2: gap in seq1
+
+static TLS unsigned char *pdp_dir = NULL;
+static TLS size_t pdp_dirn = 0;
+static TLS unsigned int *pdp_mask = NULL;
+static TLS size_t pdp_maskn = 0;
+static TLS Pdprun *pdp_run = NULL;
+static TLS size_t pdp_runn = 0;
+
+static void Pdp_free( void )
+{
+	free( pdp_dir ); pdp_dir = NULL; pdp_dirn = 0;
+	free( pdp_mask ); pdp_mask = NULL; pdp_maskn = 0;
+	free( pdp_run ); pdp_run = NULL; pdp_runn = 0;
+}
+
+static void *Pdp_grow( void *old, size_t *have, size_t want, size_t unit )
+{
+	if( *have >= want ) return( old );
+	free( old );
+	*have = want + want / 4;
+	old = malloc( *have * unit );
+	if( old == NULL ) { fprintf( stderr, "Cannot allocate memory in partA__align\n" ); exit( 1 ); }
+	return( old );
+}
+
+/* Atracking_localhom() / Atracking() on the direction bytes.  Returns the number of runs, last run first. */
+static int Pfast_path( const unsigned char *dir, size_t stride, int lgth1, int lgth2, Pdprun *run, double *impwmpt, const int *gapmap1, const int *gapmap2, int start1, int start2, int *lenpt )
+{
+	int iin = lgth1, jin = lgth2, ifi, jfi, l, n = 0, total = 0;
+	const unsigned char *dp, *t;
+	double impwm = 0.0;
+
+#define PDP_ADD( k, p1, p2, ln ) { run[n].kind = (k); run[n].pos1 = (p1); run[n].pos2 = (p2); run[n].len = (ln); total += (ln); n++; }
+	while( 1 )
+	{
+		if( iin <= 0 || jin <= 0 ) ifi = jfi = -1; // the rest is an end gap
+		else
+		{
+			ifi = iin - 1; jfi = jin - 1;
+			dp = dir + stride * iin + jin;
+			if( *dp & PDP_V )
+			{
+				t = dp - stride;
+				for( l=iin-1; l>0 && !( *t & PDP_VNEW ); l-- ) t -= stride;
+				ifi = l > 0 ? l - 1 : 0;
+			}
+			else if( *dp & PDP_H )
+			{
+				t = dp - 1;
+				for( l=jin-1; l>0 && !( *t & PDP_HNEW ); l-- ) t--;
+				jfi = l > 0 ? l - 1 : 0;
+			}
+		}
+		if( iin - ifi > 1 ) PDP_ADD( 1, ifi + 1, 0, iin - ifi - 1 )
+		if( jin - jfi > 1 ) PDP_ADD( 2, 0, jfi + 1, jin - jfi - 1 )
+		if( impwmpt && iin != lgth1 && jin != lgth2 )
+			impwm += (double)part_imp_match_out_sc( gapmap1[iin]+start1, gapmap2[jin]+start2 );
+		if( iin <= 0 || jin <= 0 ) break;
+		if( n && run[n-1].kind == 0 && run[n-1].pos1 == ifi + 1 && run[n-1].pos2 == jfi + 1 )
+		{
+			run[n-1].pos1--; run[n-1].pos2--; run[n-1].len++; total++;
+		}
+		else PDP_ADD( 0, ifi, jfi, 1 )
+		iin = ifi; jin = jfi;
+	}
+#undef PDP_ADD
+	if( impwmpt ) *impwmpt = impwm;
+	*lenpt = total;
+	return( n );
+}
+
+static void Pfast_write( char *seq, char *work, const Pdprun *run, int n, int gapkind, int len )
+{
+	char *w = work;
+	const char gap = *newgapstr;
+	while( n-- )
+	{
+		const char *s = seq + ( gapkind == 1 ? run[n].pos2 : run[n].pos1 ); // gapkind 1: this is group 2
+		int k = run[n].len;
+		if( run[n].kind == gapkind ) while( k-- ) *w++ = gap;
+		else if( k >= 16 ) { memcpy( w, s, k ); w += k; }
+		else while( k-- ) *w++ = *s++;
+	}
+	memcpy( seq, work, len );
+	seq[len] = 0;
+}
+#endif
+
 double partA__align( char **seq1, char **seq2, double *eff1, double *eff2, int icyc, int jcyc, int alloclen, int constraint, double *impmatch, int start1, int end1, int start2, int end2, int *gapmap1, int *gapmap2, char *sgap1, char *sgap2, char *egap1, char *egap2, int *chudanpt, int chudanref, int *chudanres )
 /* score no keisan no sai motokaraaru gap no atukai ni mondai ga aru */
 {
@@ -742,10 +876,16 @@ double partA__align( char **seq1, char **seq2, double *eff1, double *eff2, int i
 	double curm = 0.0;
 	double *wmrecordspt, *wmrecords1pt, *prevwmrecordspt;
 	int *warpipt, *warpjpt;
+#ifdef PDPV_HAVE
+	int fast = 0;
+#endif
 
 
 	if( seq1 == NULL )
 	{
+#ifdef PDPV_HAVE
+		Pdp_free();
+#endif
 		if( orlgth1 )
 		{
 //			fprintf( stderr, "## Freeing local arrays in A__align\n" );
@@ -952,6 +1092,10 @@ double partA__align( char **seq1, char **seq2, double *eff1, double *eff2, int i
 	for( j=0; j<jcyc; j++ ) mseq2[j] = mseq[icyc+j];
 
 
+#ifdef PDPV_HAVE
+	fast = ( outgap == 1 && !trywarp && nalphabets <= 32 ) ? Pdp_width() : 0;
+	if( !fast ) // the fast version does not use commonIP
+#endif
 	if( orlgth1 > commonAlloc1 || orlgth2 > commonAlloc2 )
 	{
 		int ll1, ll2;
@@ -1113,6 +1257,72 @@ for( i=0; i<lgth1; i++ )
 	fprintf( stderr, "fgcp1[%d]=%f\n", i, ogcp1[i] );
 for( i=0; i<lgth2; i++ ) 
 	fprintf( stderr, "fgcp2[%d]=%f\n", i, ogcp2[i] );
+#endif
+
+#ifdef PDPV_HAVE
+	if( fast )
+	{
+		const size_t stride = (size_t)lgth2 + 1;
+		double scarr[32];
+		const double *cu[32];
+		unsigned int rowmask;
+		int l, k, nrun;
+
+		pdp_dir = Pdp_grow( pdp_dir, &pdp_dirn, stride * ( (size_t)lgth1 + 1 ), 1 );
+		pdp_mask = Pdp_grow( pdp_mask, &pdp_maskn, lgth2 / 4 + 2, sizeof( unsigned int ) );
+		pdp_run = Pdp_grow( pdp_run, &pdp_runn, 2 * ( (size_t)lgth1 + lgth2 ) + 4, sizeof( Pdprun ) );
+		for( l=0; l<nalphabets; l++ ) cu[l] = cpmx2[l];
+		Adp_blockmasks( pdp_mask, cu, nalphabets, lgth2 );
+
+		for( i=1; i<lasti; i++ )
+		{
+#ifdef enablemultithread
+			if( chudanpt && *chudanpt != chudanref ) 
+			{
+				*chudanres = 1;
+				return( -1.0 );
+			}
+#endif
+			wtmp = previousw; 
+			previousw = currentw;
+			currentw = wtmp;
+			previousw[0] = initverticalw[i-1];
+
+			if( i < lgth1 ) // row lgth1 has no letters and its match scores are never used
+			{
+				for( l=0; l<nalphabets; l++ ) scarr[l] = 0.0;
+				for( k=0; k<nalphabets; k++ )
+				{
+					const double c = cpmx1[k][i], *mtx = n_dis_consweight_multi[k];
+					if( c == 0.0 ) continue; // adds exact zeros
+					for( l=0; l<nalphabets; l++ ) scarr[l] += mtx[l] * c;
+				}
+				for( l=0, rowmask=0; l<nalphabets; l++ ) if( scarr[l] ) rowmask |= 1u << l;
+				Adp_mrow( 0, lgth2, rowmask, scarr, cu, pdp_mask, currentw );
+				if( constraint )
+					part_imp_match_out_vead_gapmap( currentw, gapmap1[i]+start1, lgth2, start2, gapmap2 );
+			}
+			currentw[0] = initverticalw[i];
+			currentw[lgth2] = 0.0; // never read
+			mi = previousw[0] + ogcp2[1] * gapfreq1[i-1];
+#ifdef PDPV_X86
+			if( fast == 4 )
+				wm = Pdp_row_4( lgth2, previousw, m, currentw, pdp_dir + stride * i, gapfreq2, fgcp2, ogcp2, fgcp1[i-1], ogcp1[i], gapfreq1[i], gapfreq1[i-1], mi );
+			else
+#endif
+				wm = Pdp_row_2( lgth2, previousw, m, currentw, pdp_dir + stride * i, gapfreq2, fgcp2, ogcp2, fgcp1[i-1], ogcp1[i], gapfreq1[i], gapfreq1[i-1], mi );
+		}
+
+		nrun = Pfast_path( pdp_dir, stride, lgth1, lgth2, pdp_run, constraint ? impmatch : NULL, gapmap1, gapmap2, start1, start2, &resultlen );
+		if( alloclen < resultlen || resultlen > N )
+		{
+			fprintf( stderr, "alloclen=%d, resultlen=%d, N=%d\n", alloclen, resultlen, N );
+			ErrorExit( "LENGTH OVER!\n" );
+		}
+		for( i=0; i<icyc; i++ ) Pfast_write( seq1[i], mseq1[0], pdp_run, nrun, 2, resultlen );
+		for( j=0; j<jcyc; j++ ) Pfast_write( seq2[j], mseq1[0], pdp_run, nrun, 1, resultlen );
+		return( wm );
+	}
 #endif
 
 	for( i=1; i<lasti; i++ )

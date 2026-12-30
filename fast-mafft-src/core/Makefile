@@ -356,7 +356,7 @@ Dalignmm.o : Dalignmm.c $(HEADER)
 MSalignmm.o : MSalignmm.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c MSalignmm.c 
 
-partSalignmm.o : partSalignmm.c $(HEADER)
+partSalignmm.o : partSalignmm.c pdpvec_body.h $(HEADER)
 	$(CC) $(MYCFLAGS) -c partSalignmm.c  
 
 Lalign11.o : Lalign11.c ldpvec_body.h $(HEADER)
