@@ -451,3 +451,5 @@ extern void getweightfromname( int n, double *w, char **name );
 extern void readexternalanchors( ExtAnch **extanch, int nseq, int *nogaplen );
 extern double **loadcodonscore( FILE *, double **mtx );
 extern int codon2id( char * );
+extern void Adp_mrow( int ja, int jb, unsigned int rowmask, const double *su, const double * const *cu, const unsigned int *bm, double * restrict curw );
+extern void Adp_blockmasks( unsigned int *bm, const double * const *cu, int nu, int lgth2 );
