@@ -1,5 +1,15 @@
 # Contributing
 
+## Code changes
+
+NuMAFFT must give the same alignments as MAFFT v7.526. The **Output check** action builds both on Linux x86-64, Linux ARM and macOS, runs about 175 commands and fails if any alignment differs. To run it yourself with two installs built by the same compiler and flags:
+
+```sh
+python3 bench/check_output.py /path/to/stock/bin/mafft /path/to/numafft/bin/mafft
+```
+
+It covers small inputs only, so also test large or long sequences when a change affects them. Refinement with more than one thread can vary between runs in MAFFT itself, so those commands use `--threadit 0`.
+
 ## Benchmark publication
 
 Each project maintainer owns this repository's published measurements. The website publisher renders the data; it does not choose results, run benchmarks or certify output equivalence.
