@@ -26,6 +26,13 @@ Version 10 also changes Myers-Miller alignment, long-sequence anchor searches,
 FFT processing and buffer reuse. The local benchmark measures the complete command;
 it does not isolate a speedup for each individual change.
 
+## Accurate modes
+
+L-INS-i, which `--auto` selects for small inputs, aligns pairs in 32-bit integers with
+SIMD when every score is a whole number, and refines the alignment with SIMD in the
+same double-precision arithmetic as upstream. Scores or options outside those cases use
+the original loops. `MAFFT_LDPVEC=0` and `MAFFT_PDPVEC=0` select the original loops.
+
 ## Output compatibility
 
 For the seven locally tested input/thread cases, all 21 measured pairs and seven
