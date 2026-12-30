@@ -205,6 +205,234 @@ static double Ltracking( double *lasthorizontalw, double *lastverticalw,
 }
 
 
+// Exact int32 version of the two kernels below; MAFFT_LDPVEC=0 turns it off, 4 selects four lanes
+#if ( defined( __aarch64__ ) || defined( __ARM_NEON ) || defined( __x86_64__ ) || defined( __i386__ ) ) && ( defined( __clang__ ) || __GNUC__ >= 12 )
+#define LDPV_HAVE 1
+#define LDP_H 1
+#define LDP_V 2
+#define LDP_STOP 4
+#define LDP_HNEW 8
+#define LDP_VNEW 16
+#define LDP_LOW ( -( 1 << 29 ) )
+#define LDP_PAD 16
+#define LDPV_V 4
+#define LDPV_ATTR
+#define LDPV_NAME Ldp_row_4
+#define LDPV_DIR 1
+#include "ldpvec_body.h"
+#undef LDPV_NAME
+#undef LDPV_DIR
+#define LDPV_NAME Ldp_rowscore_4
+#define LDPV_DIR 0
+#include "ldpvec_body.h"
+#undef LDPV_NAME
+#undef LDPV_DIR
+#undef LDPV_V
+#undef LDPV_ATTR
+#if defined( __x86_64__ ) || defined( __i386__ )
+#define LDPV_X86 1
+#define LDPV_V 8
+#define LDPV_ATTR __attribute__(( target( "avx2" ) ))
+#define LDPV_NAME Ldp_row_8
+#define LDPV_DIR 1
+#include "ldpvec_body.h"
+#undef LDPV_NAME
+#undef LDPV_DIR
+#define LDPV_NAME Ldp_rowscore_8
+#define LDPV_DIR 0
+#include "ldpvec_body.h"
+#undef LDPV_NAME
+#undef LDPV_DIR
+#undef LDPV_V
+#undef LDPV_ATTR
+#endif
+
+static int Ldp_width( void ) // 0: use the original loops
+{
+	static int width = -1;
+	int w = __atomic_load_n( &width, __ATOMIC_RELAXED );
+	if( w < 0 )
+	{
+		char *e = getenv( "MAFFT_LDPVEC" );
+		w = e ? atoi( e ) : 8;
+		if( w != 0 && w != 4 ) w = 8;
+#ifdef LDPV_X86
+		__builtin_cpu_init();
+		if( w == 8 && !__builtin_cpu_supports( "avx2" ) ) w = 4;
+#else
+		if( w == 8 ) w = 4;
+#endif
+		__atomic_store_n( &width, w, __ATOMIC_RELAXED );
+	}
+	return( w );
+}
+
+static TLS int (*ldp_mtx)[0x100] = NULL;
+static TLS int *ldp_buf = NULL;
+static TLS size_t ldp_bufn = 0;
+static TLS unsigned char *ldp_dir = NULL;
+static TLS size_t ldp_dirn = 0;
+static TLS char *ldp_str = NULL;
+static TLS size_t ldp_strn = 0;
+
+static void Ldp_free( void )
+{
+	free( ldp_mtx ); ldp_mtx = NULL;
+	free( ldp_buf ); ldp_buf = NULL; ldp_bufn = 0;
+	free( ldp_dir ); ldp_dir = NULL; ldp_dirn = 0;
+	free( ldp_str ); ldp_str = NULL; ldp_strn = 0;
+}
+
+static void *Ldp_grow( void *old, size_t *have, size_t want, size_t unit )
+{
+	if( *have >= want ) return( old );
+	free( old );
+	*have = want + want / 4;
+	old = malloc( *have * unit );
+	if( old == NULL ) { fprintf( stderr, "Cannot allocate memory in L__align11\n" ); exit( 1 ); }
+	return( old );
+}
+
+// Fills the matrix; returns 0 (use the original loops) unless every score is a small whole number
+static int Ldp_fill( double **n_dynamicmtx, double localthr, const char *s1, const char *s2, int lgth1, int lgth2,
+	unsigned char **dirpt, size_t *stridept, int *maxpt, int *endipt, int *endjpt )
+{
+	int i, j, k, u, width, maxabs = 0, thr, maxwm, endi, endj, rowbest;
+	int *rows[3], *prev, *cur, *bestrow, *m, *prof, *pr, slot[0x100];
+	double v;
+	size_t len, stride;
+	unsigned char *dir = NULL;
+
+	width = Ldp_width();
+	if( width == 0 || trywarp || nalphabets > 26 || lgth1 < 1 || lgth2 < 1 || penalty > 0 || penalty_ex > 0 ) return( 0 );
+	if( !( localthr > -1e6 && localthr < 1e6 ) || localthr != (double)(int)localthr ) return( 0 );
+	thr = (int)localthr;
+
+	if( ldp_mtx == NULL )
+	{
+		ldp_mtx = calloc( 0x100, sizeof( *ldp_mtx ) );
+		if( ldp_mtx == NULL ) return( 0 );
+	}
+	for( i=0; i<nalphabets; i++ ) for( j=0; j<nalphabets; j++ )
+	{
+		v = (double)n_dynamicmtx[i][j];
+		if( !( v > -1e6 && v < 1e6 ) ) return( 0 );
+		k = (int)v;
+		if( (double)k != v ) return( 0 );
+		if( k > maxabs ) maxabs = k;
+		if( -k > maxabs ) maxabs = -k;
+		ldp_mtx[(unsigned char)amino[i]][(unsigned char)amino[j]] = k;
+	}
+	if( ( (double)maxabs - penalty_ex ) * ( (double)lgth1 + lgth2 + 64 ) - penalty + fabs( localthr ) > (double)( 1 << 28 ) ) return( 0 );
+
+	/* match rows of the letters that occur in s1; column lgth2 and the padding are never real cells */
+	len = (size_t)lgth2 + 1 + LDP_PAD;
+	for( u=0; u<0x100; u++ ) slot[u] = -1;
+	k = 0;
+	for( i=0; i<lgth1; i++ ) if( slot[(unsigned char)s1[i]] < 0 ) slot[(unsigned char)s1[i]] = k++;
+	slot[0] = k++;
+	ldp_buf = Ldp_grow( ldp_buf, &ldp_bufn, len * ( k + 4 ), sizeof( int ) );
+	rows[0] = ldp_buf; rows[1] = rows[0] + len; rows[2] = rows[1] + len; m = rows[2] + len; prof = m + len;
+	for( u=0; u<0x100; u++ ) if( slot[u] >= 0 )
+	{
+		const int *mt = ldp_mtx[u];
+		pr = prof + len * slot[u];
+		for( j=0; j<lgth2; j++ ) pr[j] = mt[(unsigned char)s2[j]];
+		for( ; j<(int)len; j++ ) pr[j] = LDP_LOW;
+	}
+	stride = len;
+	if( dirpt )
+	{
+		ldp_dir = Ldp_grow( ldp_dir, &ldp_dirn, stride * ( (size_t)lgth1 + 1 ), 1 );
+		dir = ldp_dir;
+	}
+
+	cur = rows[0];
+	memcpy( cur, prof + len * slot[(unsigned char)s1[0]], len * sizeof( int ) );
+	cur[0] = ldp_mtx[(unsigned char)s2[0]][(unsigned char)s1[0]];
+	m[0] = LDP_LOW;
+	memcpy( m + 1, prof + len * slot[(unsigned char)s1[0]], ( len - 1 ) * sizeof( int ) );
+
+	maxwm = LDP_LOW; endi = 0; bestrow = NULL;
+	for( i=1; i<=lgth1; i++ )
+	{
+		prev = cur;
+		for( k=0; rows[k]==prev || rows[k]==bestrow; k++ ) ;
+		cur = rows[k];
+		pr = prof + len * slot[(unsigned char)s1[i]];
+#ifdef LDPV_X86
+		if( width == 8 )
+			rowbest = dir ? Ldp_row_8( lgth2, prev, pr, m, cur, dir + stride * i, penalty, penalty_ex, thr )
+			              : Ldp_rowscore_8( lgth2, prev, pr, m, cur, NULL, penalty, penalty_ex, thr );
+		else
+#endif
+			rowbest = dir ? Ldp_row_4( lgth2, prev, pr, m, cur, dir + stride * i, penalty, penalty_ex, thr )
+			              : Ldp_rowscore_4( lgth2, prev, pr, m, cur, NULL, penalty, penalty_ex, thr );
+		cur[0] = i < lgth1 ? ldp_mtx[(unsigned char)s2[0]][(unsigned char)s1[i]] : 0;
+		if( rowbest > maxwm )
+		{
+			maxwm = rowbest;
+			endi = i;
+			bestrow = cur;
+		}
+	}
+	*maxpt = maxwm;
+	if( dirpt )
+	{
+		endj = 1;
+		if( maxwm >= thr ) // the first cell of the row with that score (w = c - match)
+		{
+			pr = prof + len * slot[(unsigned char)s1[endi]];
+			while( bestrow[endj] - pr[endj] != maxwm || ( dir[stride*endi+endj] & LDP_STOP ) ) endj++;
+		}
+		*endipt = endi;
+		*endjpt = endj;
+		*dirpt = dir;
+		*stridept = stride;
+	}
+	return( 1 );
+}
+
+/* Ltracking() on the direction bytes. */
+static void Lfast_tracking( const char *s1, const char *s2, int lgth1, int lgth2, char *r1, char *r2,
+	const unsigned char *dir, size_t stride, int *off1pt, int *off2pt, int iin, int jin, char **out1, char **out2 )
+{
+	int l, ifi, jfi;
+	const char gap = *newgapstr;
+	const unsigned char *dp;
+
+	r1 += lgth1 + lgth2; *r1 = 0;
+	r2 += lgth1 + lgth2; *r2 = 0;
+	while( 1 )
+	{
+		dp = dir + stride * iin + jin;
+		ifi = iin - 1; jfi = jin - 1;
+		if( *dp & LDP_V )
+		{
+			const unsigned char *t = dp - stride;
+			for( l=iin-1; l>0 && !( *t & LDP_VNEW ); l-- ) t -= stride;
+			ifi = l > 0 ? l - 1 : 0;
+		}
+		else if( *dp & LDP_H )
+		{
+			const unsigned char *t = dp - 1;
+			for( l=jin-1; l>0 && !( *t & LDP_HNEW ); l-- ) t--;
+			jfi = l > 0 ? l - 1 : 0;
+		}
+		for( l=iin-ifi-1; l>0; l-- ) { *--r1 = s1[ifi+l]; *--r2 = gap; }
+		for( l=jin-jfi-1; l>0; l-- ) { *--r1 = gap; *--r2 = s2[jfi+l]; }
+		*--r1 = s1[ifi];
+		*--r2 = s2[jfi];
+		if( ifi == 0 || jfi == 0 || ( dir[stride*ifi+jfi] & LDP_STOP ) ) break;
+		iin = ifi; jin = jfi;
+	}
+	*off1pt = ifi;
+	*off2pt = jfi;
+	*out1 = r1;
+	*out2 = r2;
+}
+#endif
+
 double L__align11( double **n_dynamicmtx, double scoreoffset, char **seq1, char **seq2, int alloclen, int *off1pt, int *off2pt )
 /* score no keisan no sai motokaraaru gap no atukai ni mondai ga aru */
 {
@@ -266,6 +494,9 @@ double L__align11( double **n_dynamicmtx, double scoreoffset, char **seq1, char 
 
 	if( seq1 == NULL )
 	{
+#ifdef LDPV_HAVE
+		Ldp_free();
+#endif
 		if( orlgth1 > 0 && orlgth2 > 0 )
 		{
 			orlgth1 = 0;
@@ -298,6 +529,37 @@ double L__align11( double **n_dynamicmtx, double scoreoffset, char **seq1, char 
 
 	lgth1 = strlen( seq1[0] );
 	lgth2 = strlen( seq2[0] );
+
+#ifdef LDPV_HAVE
+	{
+		unsigned char *fdir;
+		size_t fstride;
+		int fmax;
+		if( Ldp_fill( n_dynamicmtx, localthr, seq1[0], seq2[0], lgth1, lgth2, &fdir, &fstride, &fmax, &endali, &endalj ) )
+		{
+			char *r1, *r2;
+			if( (double)fmax < localthr )
+			{
+				strcpy( seq1[0], "" );
+				strcpy( seq2[0], "" );
+				*off1pt = *off2pt = 0;
+				fprintf( stderr, "maxwm <- 0.0 \n" );
+				return( 0.0 );
+			}
+			ldp_str = Ldp_grow( ldp_str, &ldp_strn, 2 * ( (size_t)lgth1 + lgth2 + 1 ), 1 );
+			Lfast_tracking( seq1[0], seq2[0], lgth1, lgth2, ldp_str, ldp_str + lgth1 + lgth2 + 1, fdir, fstride, off1pt, off2pt, endali, endalj, &r1, &r2 );
+			resultlen = strlen( r1 );
+			if( alloclen < resultlen || resultlen > N )
+			{
+				fprintf( stderr, "alloclen=%d, resultlen=%d, N=%d\n", alloclen, resultlen, N );
+				ErrorExit( "LENGTH OVER!\n" );
+			}
+			memcpy( seq1[0], r1, resultlen + 1 );
+			memcpy( seq2[0], r2, resultlen + 1 );
+			return( (double)fmax );
+		}
+	}
+#endif
 
 
 	warpbase = lgth1 + lgth2;
@@ -788,6 +1050,9 @@ double L__align11_noalign( double **n_dynamicmtx, char **seq1, char **seq2 )
 
 	if( seq1 == NULL )
 	{
+#ifdef LDPV_HAVE
+		Ldp_free();
+#endif
 		if( orlgth1 > 0 && orlgth2 > 0 )
 		{
 			orlgth1 = 0;
@@ -820,6 +1085,21 @@ double L__align11_noalign( double **n_dynamicmtx, char **seq1, char **seq2 )
 
 	lgth1 = strlen( seq1[0] );
 	lgth2 = strlen( seq2[0] );
+
+#ifdef LDPV_HAVE
+	{
+		int fmax;
+		if( Ldp_fill( n_dynamicmtx, localthr, seq1[0], seq2[0], lgth1, lgth2, NULL, NULL, &fmax, NULL, NULL ) )
+		{
+			if( (double)fmax < localthr )
+			{
+				fprintf( stderr, "maxwm <- 0.0 \n" );
+				return( 0.0 );
+			}
+			return( (double)fmax );
+		}
+	}
+#endif
 
 	if( lgth1 > orlgth1 || lgth2 > orlgth2 )
 	{
