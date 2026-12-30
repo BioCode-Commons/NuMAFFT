@@ -24,6 +24,12 @@ The input hashes, lengths, commands and output comparisons are in each
 `biocode/results/*/manifest.json` and `runs.jsonl`. RNASim and prot2k are simulated;
 they should not be described as empirical biological samples.
 
+## Inputs used by the output check
+
+`check/` holds fixed random subsets of the same CC0 archive: 150 sequences each from the
+HomFam SDR and aldosered families, and 60 from RNASim. `check_output.py` cuts them down
+and adds simulated sequences.
+
 ## Historical and optional inputs
 
 The same release contains the larger RNASim, 16S and HomFam inputs used by the original
