@@ -1,0 +1,60 @@
+name: Output check
+on:
+  pull_request:
+    paths: ['fast-mafft-src/**', 'bench/check/**', 'bench/check_output.py', 'bench/simulate*.py', '.github/workflows/output-check.yml']
+  push:
+    branches: [main]
+    paths: ['fast-mafft-src/**', 'bench/check/**', 'bench/check_output.py', 'bench/simulate*.py', '.github/workflows/output-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: output-check-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  STOCK: f06435426d1c7a866674d5250dfd48f918b912b6 # unmodified MAFFT v7.526
+jobs:
+  compare:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'Linux x86-64, gcc', os: ubuntu-24.04, cc: gcc, cflags: '-O3' }
+          - { name: 'Linux x86-64, gcc native', os: ubuntu-24.04, cc: gcc, cflags: '-O3 -march=native' }
+          - { name: 'Linux x86-64, clang', os: ubuntu-24.04, cc: clang, cflags: '-O3' }
+          - { name: 'Linux ARM, gcc', os: ubuntu-24.04-arm, cc: gcc, cflags: '-O3' }
+          - { name: 'macOS ARM, clang', os: macos-15, cc: clang, cflags: '-O3' }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Add the German locale and mawk, which prints 0,1 in it
+        if: runner.os == 'Linux'
+        run: |
+          sudo locale-gen de_DE.UTF-8
+          command -v mawk || { sudo apt-get update && sudo apt-get install -y mawk; }
+          sudo update-alternatives --set awk "$(command -v mawk)"
+          LC_ALL=de_DE.UTF-8 awk 'BEGIN { print 0.1 + 0 }'
+          lscpu | grep -E 'Model name|Architecture'
+          grep -o -m1 -w avx2 /proc/cpuinfo || true
+      - name: Build stock MAFFT and this version
+        env:
+          CC: ${{ matrix.cc }}
+          FLAGS: ${{ matrix.cflags }}
+        run: |
+          "$CC" --version | head -1
+          mkdir "$RUNNER_TEMP/stock"
+          git archive "$STOCK" fast-mafft-src | tar -x -C "$RUNNER_TEMP/stock"
+          build() {
+            make -C "$1/fast-mafft-src/core" clean > /dev/null
+            make -C "$1/fast-mafft-src/core" -j4 CC="$CC" CFLAGS="$FLAGS" PREFIX="$2" > "$2.log" 2>&1 &&
+            make -C "$1/fast-mafft-src/core" install CC="$CC" CFLAGS="$FLAGS" PREFIX="$2" >> "$2.log" 2>&1 || { tail -30 "$2.log"; exit 1; }
+          }
+          build "$RUNNER_TEMP/stock" "$RUNNER_TEMP/stock-mafft"
+          build "$PWD" "$RUNNER_TEMP/numafft"
+      - name: Compare alignments
+        run: python3 bench/check_output.py "$RUNNER_TEMP/stock-mafft/bin/mafft" "$RUNNER_TEMP/numafft/bin/mafft" --german
