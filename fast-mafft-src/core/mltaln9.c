@@ -17174,6 +17174,26 @@ static void movereg_swap( char *seq1, char *seq2, LocalHom *tmpptr, int *start1p
 	}
 }
 
+/* column of every residue (non-gap letter) of each sequence; the maps are stored one after another */
+static int *residuecolumns( char **seq, int clus, int *nres, size_t *start )
+{
+	int i, n, *map;
+	size_t total = 0;
+	char *pt;
+
+	for( i=0; i<clus; i++ ) total += strlen( seq[i] );
+	map = malloc( ( total + 1 ) * sizeof( int ) );
+	if( map == NULL ) { fprintf( stderr, "Cannot allocate residue map\n" ); exit( 1 ); }
+	for( i=0, total=0; i<clus; i++ )
+	{
+		start[i] = total;
+		for( pt=seq[i], n=0; *pt; pt++ ) if( *pt != '-' ) map[total+n++] = (int)( pt - seq[i] );
+		nres[i] = n;
+		total += n;
+	}
+	return( map );
+}
+
 void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int lgth2, char **seq1, char **seq2, double *eff1, double *eff2, double *eff1_kozo, double *eff2_kozo, LocalHom ***localhom, char *swaplist, int forscore, int *orinum1, int *orinum2 )
 {
 	int i, j, k1, k2, start1, start2, end1, end2;
@@ -17181,6 +17201,8 @@ void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int
 	char *pt1, *pt2;
 	LocalHom *tmpptr;
 	void (*movefunc)(char *, char *, LocalHom *, int *, int *, int *, int * );
+	int *map1, *map2, *nres1, *nres2;
+	size_t *mst1, *mst2;
 
 #if 0
 	fprintf( stderr, "eff1 in _init_strict = \n" );
@@ -17193,6 +17215,15 @@ void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int
 	for( i=0; i<lgth1; i++ ) for( j=0; j<lgth2; j++ )
 		impmtx[i][j] = 0.0;
 	effijx = 1.0 * fastathreshold;
+
+	nres1 = AllocateIntVec( clus1 + 1 );
+	nres2 = AllocateIntVec( clus2 + 1 );
+	mst1 = calloc( clus1 + 1, sizeof( size_t ) );
+	mst2 = calloc( clus2 + 1, sizeof( size_t ) );
+	if( mst1 == NULL || mst2 == NULL ) { fprintf( stderr, "Cannot allocate residue map\n" ); exit( 1 ); }
+	map1 = residuecolumns( seq1, clus1, nres1, mst1 );
+	map2 = residuecolumns( seq2, clus2, nres2, mst2 );
+
 	for( i=0; i<clus1; i++ )
 	{
 		if( swaplist && swaplist[i] ) movefunc = movereg_swap;
@@ -17214,6 +17245,23 @@ void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int
 			tmpptr = localhom[i][j];
 			while( tmpptr )
 			{
+				{
+					// same cells, order and sums as movefunc() and the walk below
+					const int sw = ( movefunc == movereg_swap );
+					const int s1 = sw ? tmpptr->start2 : tmpptr->start1, e1 = sw ? tmpptr->end2 : tmpptr->end1;
+					const int s2 = sw ? tmpptr->start1 : tmpptr->start2, e2 = sw ? tmpptr->end1 : tmpptr->end2;
+					if( 0 <= s1 && s1 <= e1 && e1 < nres1[i] && 0 <= s2 && s2 <= e2 && e2 < nres2[j] )
+					{
+						const int *c1 = map1 + mst1[i] + s1, *c2 = map2 + mst2[j] + s2;
+						const int n = MIN( e1 - s1, e2 - s2 ) + 1;
+						if( tmpptr->korh == 'k' )
+							for( k1=0; k1<n; k1++ ) impmtx[c1[k1]][c2[k1]] += tmpptr->importance * effij_kozo;
+						else
+							for( k1=0; k1<n; k1++ ) impmtx[c1[k1]][c2[k1]] += tmpptr->importance * effij;
+						tmpptr = tmpptr->next;
+						continue;
+					}
+				}
 //				fprintf( stderr, "start1 = %d\n", tmpptr->start1 );
 //				fprintf( stderr, "end1   = %d\n", tmpptr->end1   );
 //				fprintf( stderr, "i = %d, seq1 = \n%s\n", i, seq1[i] );
@@ -17271,6 +17319,12 @@ void fillimp( double **impmtx, double *imp, int clus1, int clus2, int lgth1, int
 			}
 		}
 	}
+	free( map1 );
+	free( map2 );
+	free( mst1 );
+	free( mst2 );
+	FreeIntVec( nres1 );
+	FreeIntVec( nres2 );
 #if 0
 	printf( "orinum1=%d, orinum2=%d\n", *orinum1, *orinum2 );
 	if( *orinum1 == 0 )
