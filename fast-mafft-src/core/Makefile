@@ -47,7 +47,9 @@ else
 STDF = -std=c99
 endif
 
-MYCFLAGS = $(MNO_CYGWIN) $(ENABLE_MULTITHREAD) $(ENABLE_ATOMIC) $(STDF) $(CFLAGS)
+# Comes last so that -Ofast or -ffast-math in CFLAGS cannot change the alignment.
+SAFEFP = -fno-fast-math
+MYCFLAGS = $(MNO_CYGWIN) $(ENABLE_MULTITHREAD) $(ENABLE_ATOMIC) $(STDF) $(CFLAGS) $(SAFEFP)
 
 INSTALL = install
 
@@ -524,6 +526,12 @@ mtxutl.o : mtxutl.c
 
 addfunctions.o : addfunctions.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c addfunctions.c
+
+dndblast.o : dndblast.c $(HEADER)
+	$(CC) $(MYCFLAGS) -c dndblast.c
+
+filter.o : filter.c $(HEADER)
+	$(CC) $(MYCFLAGS) -c filter.c
 
 score.o : score.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c score.c
