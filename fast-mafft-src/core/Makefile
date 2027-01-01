@@ -525,6 +525,12 @@ mtxutl.o : mtxutl.c
 addfunctions.o : addfunctions.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c addfunctions.c
 
+dndblast.o : dndblast.c $(HEADER)
+	$(CC) $(MYCFLAGS) -c dndblast.c
+
+filter.o : filter.c $(HEADER)
+	$(CC) $(MYCFLAGS) -c filter.c
+
 score.o : score.c $(HEADER)
 	$(CC) $(MYCFLAGS) -c score.c
 
