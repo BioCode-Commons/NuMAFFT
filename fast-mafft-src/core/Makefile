@@ -47,7 +47,9 @@ else
 STDF = -std=c99
 endif
 
-MYCFLAGS = $(MNO_CYGWIN) $(ENABLE_MULTITHREAD) $(ENABLE_ATOMIC) $(STDF) $(CFLAGS)
+# Comes last so that -Ofast or -ffast-math in CFLAGS cannot change the alignment.
+SAFEFP = -fno-fast-math
+MYCFLAGS = $(MNO_CYGWIN) $(ENABLE_MULTITHREAD) $(ENABLE_ATOMIC) $(STDF) $(CFLAGS) $(SAFEFP)
 
 INSTALL = install
 
